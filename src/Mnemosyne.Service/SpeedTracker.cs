@@ -21,7 +21,10 @@ public sealed class SpeedTracker
     // Ground speed is measured HORIZONTALLY and capped tighter: a fall has constant terminal
     // velocity, which is exactly the "sustained consistent streak" calibration looks for, and
     // it once poisoned ground to 54.9 y/s. Real ground movement is essentially horizontal.
-    private const float MaxGround = 25f;      // y/s; no ground mount comes close
+    // Capped below what carries a character, too: the Cosmoliner's ziplines (and dungeon shuttles)
+    // move you along the ground, not flying, at about 25 y/s for tens of seconds - a perfect streak -
+    // and calibrated ground to 24.9 y/s (2026-11-14), which made every walk look faster than a ride.
+    private const float MaxGround = 15f;      // y/s; above any mount, below the rides
     private const float MaxFly = 60f;         // flight is genuinely fast and genuinely 3D
     private const float MinCalibratable = 1f; // ignore idle drift
     private const int StreakNeeded = 3;       // consecutive ~1 s windows agreeing
@@ -60,6 +63,11 @@ public sealed class SpeedTracker
             _calibration = File.Exists(PersistPath)
                 ? JsonSerializer.Deserialize<Calibration>(File.ReadAllText(PersistPath)) ?? new()
                 : new();
+            if (_calibration.Ground > MaxGround)
+            {
+                Console.WriteLine($"speed calibration: ground {_calibration.Ground:f1} y/s is past the {MaxGround} y/s cap (a ride) - recalibrating");
+                _calibration.Ground = null; // a ride got in before the cap came down
+            }
         }
         catch
         {

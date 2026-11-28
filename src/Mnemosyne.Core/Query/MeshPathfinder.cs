@@ -217,6 +217,14 @@ public sealed class MeshPathfinder(DtNavMesh mesh)
         return polyRef;
     }
 
+    /// <summary>The walkable poly within a box around a point and the point on it; 0 when none.
+    /// For a tight look at what is right there, where the 5 y snap would find something else.</summary>
+    public (long Ref, Vector3 Point) NearestOnMesh(Vector3 p, Vector3 halfExtents)
+    {
+        _query.FindNearestPoly(p.SystemToRecast(), halfExtents.SystemToRecast(), _filter, out var polyRef, out var pt, out _);
+        return (polyRef, pt.RecastToSystem());
+    }
+
     /// <summary>Label every walkable poly with its connected component, once per mesh. Override
     /// links are deliberately not baked in: they arrive per query and there are only ever a
     /// handful, so <see cref="UnionIslands"/> merges the few islands they bridge on top.</summary>

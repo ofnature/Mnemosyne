@@ -42,6 +42,13 @@ public sealed partial class ZoneService
         // service finds itself once the background audit has run (StartAutoObstacles).
         public volatile IReadOnlyList<ObstacleShape> PadObstacles = [];
 
+        // The Cosmoliner's lines and the walks between them (TransitPlanner), worked out in the
+        // background once the zone loads (StartTransit); null until then, and in zones without one.
+        // LinesDown: lines a follower reported as not carrying it - not built yet on that world -
+        // left out until the time given.
+        public volatile TransitPlanner? Transit;
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<uint, DateTime> LinesDown = new();
+
         // reachableCells floods, keyed by start poly: the component walk is the expensive half
         // of that query, and consumers ask repeatedly from the same spot with different windows.
         // Capped, because a component is a big set of poly refs and a sweeping consumer asks
@@ -68,6 +75,11 @@ public sealed partial class ZoneService
     // sized for a fleet: the user runs 4 game clients, potentially in 4 different zones,
     // and the viewer browses a fifth
     private const int MaxLoaded = 10;
+    // The Cosmoliner is only asked about walks longer than this: boarding a line for a short hop never pays.
+    private const float MinRideRoute = 150f;
+    // Ground speed for weighing a ride before any has been calibrated (SpeedTracker), y/s.
+    private const float DefaultWalkSpeed = 7f;
+
     // fly search budget: ~125k nodes/s, so this keeps worst-case fly queries ~1.5s.
     // Exhaustion yields a partial path toward the goal; clients re-query from its end.
     private const int FlyStepBudget = 200_000;
@@ -775,9 +787,15 @@ public sealed partial class ZoneService
                 walkCircles.Add((centre, radius));
         }
 
+        // `obstacles`: things standing on walkable mesh that this request alone should keep clear
+        // of - revealed deep-dungeon traps, which Ariadne sends from the object table. Padded round
+        // exactly like the solids the mesh never carved, so a route bends round a trap inside the
+        // one corridor poly it shares with it, which no poly filter or cost can do.
+        var padObstacles = RequestObstacles(req, zone.PadObstacles, from, to);
+
         lock (zone.Lock)
         {
-            List<Vector3> waypoints;
+            List<Vector3> waypoints = []; // every branch below sets it
             bool partial = false;
             bool avoidIgnored = false;
             FindPathResponse? walkFailure = null; // classification for a partial walk route
@@ -785,6 +803,8 @@ public sealed partial class ZoneService
             int flyLegCount = 0;                   // waypoints belonging to the fly leg
             bool groundWasFaster = false;          // a fly request answered with a ground route
             bool budgetExhausted = false;          // a search ran out of budget: this route is the best it found
+            List<LegDto>? rideLegs = null;         // a walk route that rides the Cosmoliner, leg by leg
+            double? rideSeconds = null;            // its planned time, rides included
             Vector3? disconnectedTo = null;        // `to` is in another island; this is the closest reachable ground
             if (req.Fly == true)
             {
@@ -814,7 +834,7 @@ public sealed partial class ZoneService
                         {
                             var route = plan.Flatten();
                             PathPadding.Apply(zone.Mesh, route, req.Clearance ?? PathPadding.DefaultPad,
-                                zone.PadObstacles);
+                                padObstacles);
                             Console.WriteLine($"'{zone.Key}': {plan.Summary} ({plan.TotalSeconds:f1}s)");
 
                             // Legs index into the flat array. Padding only ever touches the
@@ -943,7 +963,7 @@ public sealed partial class ZoneService
                         // skip the tail's first waypoint: it is the landing point we already have
                         waypoints.AddRange(tail.Waypoints.Skip(1));
                         PathPadding.Apply(zone.Mesh, waypoints, req.Clearance ?? PathPadding.DefaultPad,
-                            zone.PadObstacles);
+                            padObstacles);
                         partial = false;
                         walkTailFrom = landing;
                         flyLegCount = waypoints.Count - (tail.Waypoints.Count - 1);
@@ -971,7 +991,7 @@ public sealed partial class ZoneService
                                 + $"{airEta:f1}s over {PathLength(waypoints):f0}m flying) - answering with the ground route");
                             waypoints = ground.Waypoints;
                             PathPadding.Apply(zone.Mesh, waypoints, req.Clearance ?? PathPadding.DefaultPad,
-                                zone.PadObstacles);
+                                padObstacles);
                             groundWasFaster = true;
                         }
                     }
@@ -1015,7 +1035,48 @@ public sealed partial class ZoneService
                     avoidIgnored = true;
                 if (result == null)
                     return ClassifyWalkFailure(req, zone, from, to);
-                if (result.DisconnectedTo is { } unreachable)
+
+                // The Cosmoliner: ride it when that is quicker, or when it is the only way there
+                // (TransitPlanner). A short walk is never worth boarding for, so it is not asked.
+                TransitRoute? ride = null;
+                if (zone.Transit is { } transit && (result.Partial || PathLength(result.Waypoints) > MinRideRoute))
+                {
+                    var now = DateTime.UtcNow;
+                    ride = transit.Plan(zone.Pathfinder, from, to, result.Partial ? null : result.Waypoints,
+                        _speeds.GroundSpeed is { } ground and > 0.5f ? ground : DefaultWalkSpeed,
+                        hop => !(zone.LinesDown.TryGetValue(hop.Id, out var until) && until > now), avoidFilter);
+                }
+                if (ride != null)
+                {
+                    // Pad each walk on its own: padding may add waypoints, and a ride's trigger and
+                    // landing must stay exactly where they are, at the ends of the walks around them.
+                    var clearanceRide = req.Clearance ?? PathPadding.DefaultPad;
+                    waypoints = [];
+                    rideLegs = [];
+                    var walkStart = 0;
+                    var segmentStart = 0;
+                    foreach (var (landing, _) in ride.Rides.Append((ride.Waypoints.Count, 0u)))
+                    {
+                        var walk = ride.Waypoints.GetRange(segmentStart, Math.Min(landing, ride.Waypoints.Count) - segmentStart);
+                        if (clearanceRide > 0 && walk.Count > 2)
+                            PathPadding.Apply(zone.Mesh, walk, clearanceRide, padObstacles);
+                        waypoints.AddRange(walk);
+                        if (waypoints.Count > walkStart)
+                            rideLegs.Add(new LegDto { Mode = "walk", First = walkStart, Count = waypoints.Count - walkStart });
+                        if (landing >= ride.Waypoints.Count)
+                            break;
+                        // the ride: one waypoint, where the game sets you down
+                        rideLegs.Add(new LegDto { Mode = "ride", Enter = "zipline", First = waypoints.Count, Count = 1 });
+                        waypoints.Add(ride.Waypoints[landing]);
+                        walkStart = waypoints.Count;
+                        segmentStart = landing + 1;
+                    }
+                    rideSeconds = ride.Seconds;
+                    partial = false;
+                    Console.WriteLine($"findPath '{zone.Key}': {ride.Rides.Count} Cosmoliner ride(s), {ride.Seconds:f0} s"
+                        + (float.IsPositiveInfinity(ride.WalkSeconds) ? " (no walking route)" : $" against {ride.WalkSeconds:f0} s on foot"));
+                }
+                else if (result.DisconnectedTo is { } unreachable)
                 {
                     // The islands proved `to` is in another component, and this route runs to the
                     // closest reachable ground instead. No search can do better than that - and
@@ -1037,6 +1098,8 @@ public sealed partial class ZoneService
                     // right.
                     walkFailure = ClassifyWalkFailure(req, zone, from, to);
                 }
+                if (ride == null)
+                {
                 waypoints = result.Waypoints;
                 partial = result.Partial;
                 if (tolerance > 0 && waypoints.Count > 2)
@@ -1055,7 +1118,8 @@ public sealed partial class ZoneService
                 // the tolerance trim so the final waypoint, which the trim just chose, stays put.
                 var clearance = req.Clearance ?? PathPadding.DefaultPad;
                 if (clearance > 0)
-                    PathPadding.Apply(zone.Mesh, waypoints, clearance, zone.PadObstacles);
+                    PathPadding.Apply(zone.Mesh, waypoints, clearance, padObstacles);
+                }
             }
             float pathLength = 0;
             for (int i = 1; i < waypoints.Count; ++i)
@@ -1080,7 +1144,7 @@ public sealed partial class ZoneService
                     : null),
                 // Padding can insert waypoints into the tail, so the split is recomputed from
                 // the final array rather than remembered from before it ran.
-                Legs = groundWasFaster
+                Legs = rideLegs ?? (groundWasFaster
                     ? [new LegDto { Mode = "walk", Enter = "land", First = 0, Count = waypoints.Count }]
                     : walkTailFrom == null ? null :
                 [
@@ -1092,8 +1156,8 @@ public sealed partial class ZoneService
                         First = flyLegCount,
                         Count = waypoints.Count - flyLegCount,
                     },
-                ],
-                EtaSeconds = modeSpeed is { } v && v > 0.5f ? pathLength / v : null,
+                ]),
+                EtaSeconds = rideSeconds ?? (modeSpeed is { } v && v > 0.5f ? pathLength / v : null),
             };
         }
     }
@@ -1240,6 +1304,7 @@ public sealed partial class ZoneService
             _zones[key] = zone;
         }
         StartAutoObstacles(zone);
+        StartTransit(zone);
         return zone;
     }
 
@@ -1250,6 +1315,29 @@ public sealed partial class ZoneService
     // A recorded obstacle fixes it (padding treats it as a cylinder), but only on the PC holding the
     // record. So every zone is audited once in the background (SolidAudit, ~15 s) and the result
     // cached beside the mesh's stamp; padding then steers round them on any PC.
+    /// <summary>The zone's padded obstacles plus this request's own. Each request obstacle is shrunk
+    /// so that, with the padding round it, it covers neither the start nor the goal: a toon standing
+    /// beside a trap otherwise walked a loop out round it before setting off (2026-11-22).</summary>
+    private static IReadOnlyList<ObstacleShape> RequestObstacles(Request req, IReadOnlyList<ObstacleShape> zoneObstacles,
+        Vector3 from, Vector3 to)
+    {
+        if (req.Obstacles is not { Length: > 0 } extra)
+            return zoneObstacles;
+        var all = new List<ObstacleShape>(zoneObstacles.Count + extra.Length);
+        all.AddRange(zoneObstacles);
+        foreach (var o in extra)
+        {
+            if (o is not { Length: 4 } || o[3] <= 0)
+                continue;
+            var centre = new Vector3(o[0], o[1], o[2]);
+            var room = MathF.Min(DistanceXZ(from, centre), DistanceXZ(to, centre)) - PathPadding.DefaultPad - 0.25f;
+            var radius = MathF.Min(o[3], room);
+            if (radius > 0)
+                all.Add(new ObstacleShape { Center = [o[0], o[1], o[2]], Radius = radius, Height = 2f, Note = "request" });
+        }
+        return all;
+    }
+
     private static readonly SemaphoreSlim AutoObstacleGate = new(1, 1);
     private const float AutoObstacleMinHeight = 1.5f; // as `solids`: tall enough to stop a body
     private const float AutoObstacleMaxRadius = 2f;   // bigger is a building the mesh carves anyway
@@ -1261,6 +1349,45 @@ public sealed partial class ZoneService
     {
         public string MeshStamp { get; set; } = "";
         public List<ObstacleShape> Obstacles { get; set; } = [];
+    }
+
+    /// <summary>The Cosmoliner, for zones that have one (Cosmic Exploration): read its lines from the
+    /// layout, keep those whose ends are on this mesh, and work out the walks between them. A few
+    /// hundred walk searches (10 s on Sinus Ardorum), so in the background, with its own pathfinder
+    /// and GameData; routes ignore the lines until it is done.</summary>
+    private void StartTransit(LoadedZone zone)
+    {
+        if (_sqpackDir is not { } sqpack || ZoneNames.Lookup(zone.Key)?.Bg is not { Length: > 0 } bg || !bg.Contains("/cos_"))
+            return;
+        _ = Task.Run(async () =>
+        {
+            await AutoObstacleGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var lines = Mnemosyne.Builder.Ziplines.Read(new Lumina.GameData(sqpack), bg);
+                if (lines.Count == 0)
+                    return;
+                var pathfinder = new MeshPathfinder(zone.Mesh); // its own query: zone.Pathfinder serves requests
+                var onMesh = new Vector3(2, 5, 2);
+                var hops = lines
+                    .Where(l => pathfinder.NearestOnMesh(l.Entry, onMesh).Ref != 0 && pathfinder.NearestOnMesh(l.Exit, onMesh).Ref != 0)
+                    .Select(l => new TransitHop(l.Entry, l.Exit, l.Length, l.PathId))
+                    .ToList();
+                var planner = TransitPlanner.Build(pathfinder, hops);
+                zone.Transit = planner;
+                Console.WriteLine($"'{zone.Key}': Cosmoliner {hops.Count} of {lines.Count} lines on the mesh, "
+                    + $"{planner.EdgeCount} walks between them ({sw.Elapsed.TotalSeconds:f1} s) - walk routes ride it now");
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"'{zone.Key}': Cosmoliner not read ({e.Message}) - routes walk");
+            }
+            finally
+            {
+                AutoObstacleGate.Release();
+            }
+        });
     }
 
     private void StartAutoObstacles(LoadedZone zone)

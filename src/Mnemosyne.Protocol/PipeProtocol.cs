@@ -51,6 +51,7 @@ public sealed class Request
     public float[]? AvoidCenter { get; set; }
     public float? AvoidRadius { get; set; }
     public float[][]? Avoid { get; set; }      // findPath: [x, y, z, radius] circles, walk legs (2026-10-02)
+    public float[][]? Obstacles { get; set; }  // findPath: [x, y, z, radius] cylinders walk routes pad round - revealed deep-dungeon traps (2026-11-21)
 
     // Query.Mesh.* ops
     public float[]? Point { get; set; }

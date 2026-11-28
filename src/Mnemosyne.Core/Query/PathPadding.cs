@@ -44,7 +44,10 @@ public static class PathPadding
     public static int Apply(DtNavMesh mesh, List<Vector3> waypoints, float pad = DefaultPad,
         IReadOnlyList<ObstacleShape>? obstacles = null)
     {
-        if (pad <= 0 || waypoints.Count <= 2)
+        // Two waypoints is a straight route with nothing to move, but its one leg can still pass
+        // a trap or a post: the leg pass below bends it. Skipping two-point routes left a revealed
+        // landmine in the middle of a Pilgrim's Traverse corridor run untouched (2026-11-21).
+        if (pad <= 0 || waypoints.Count < 2)
             return 0;
 
         var query = new DtNavMeshQuery(mesh);
@@ -102,8 +105,8 @@ public static class PathPadding
         for (int step = 1; step < steps; ++step)
         {
             var c = Clearance(query, filter, solids, Vector3.Lerp(a, b, step / (float)steps));
-            if (c < 0)
-                return -1; // leaves the mesh: never merge across that
+            if (float.IsNaN(c) || c < 0)
+                return -1; // leaves the mesh, or enters an obstacle: never merge across that
             worst = MathF.Min(worst, c);
         }
         return worst;
@@ -136,8 +139,9 @@ public static class PathPadding
                 for (int step = 1; step < steps; ++step)
                 {
                     var t = step / (float)steps;
+                    // negative is inside an obstacle - the very point to bend round, not one to skip
                     var c = Clearance(query, filter, solids, Vector3.Lerp(a, b, t));
-                    if (c >= 0 && c < worst)
+                    if (!float.IsNaN(c) && c < worst)
                     {
                         worst = c;
                         worstT = t;
@@ -150,7 +154,7 @@ public static class PathPadding
                 // well-placed waypoint turns a scrape into an arc, and extra waypoints cost
                 // the follower turns.
                 var pinch = Vector3.Lerp(a, b, worstT);
-                if (!TryPad(query, filter, solids, pinch, pad, out var relief))
+                if (!TryPad(query, filter, solids, pinch, pad, out var relief, along: b - a))
                     continue;
                 if (Clearance(query, filter, solids, relief) <= worst + 0.05f)
                     continue; // no real gain; leave the leg straight
@@ -171,21 +175,24 @@ public static class PathPadding
     /// <summary>Clearance at a point: distance to the nearest thing you would walk into - a
     /// mesh boundary, or a recorded obstacle the mesh never carved. -1 when off the mesh.</summary>
     public static float Clearance(DtNavMeshQuery query, IDtQueryFilter filter, Vector3 p)
-        => Clearance(query, filter, ObstacleIndex.Empty, p);
+        => OffMeshAsMinusOne(Clearance(query, filter, ObstacleIndex.Empty, p));
 
     public static float Clearance(DtNavMeshQuery query, IDtQueryFilter filter,
         IReadOnlyList<ObstacleShape> solids, Vector3 p)
-        => Clearance(query, filter, new ObstacleIndex(solids), p);
+        => OffMeshAsMinusOne(Clearance(query, filter, new ObstacleIndex(solids), p));
 
+    private static float OffMeshAsMinusOne(float c) => float.IsNaN(c) ? -1 : c;
+
+    /// <summary>NaN when off the mesh; negative when inside an obstacle (by how far).</summary>
     private static float Clearance(DtNavMeshQuery query, IDtQueryFilter filter,
         ObstacleIndex solids, Vector3 p)
     {
         query.FindNearestPoly(p.SystemToRecast(), new(2, 4, 2), filter, out var polyRef, out _, out _);
         if (polyRef == 0)
-            return -1;
+            return float.NaN;
         if (query.FindDistanceToWall(polyRef, p.SystemToRecast(), WallSearchRadius, filter,
                 out var dist, out _, out _).Failed())
-            return -1;
+            return float.NaN;
         return MathF.Min(dist, ObstacleClearance(solids, p, out _));
     }
 
@@ -213,8 +220,12 @@ public static class PathPadding
         return best;
     }
 
+    /// <param name="along">The leg being bent, when there is one. Stepping along it gains nothing:
+    /// the escape is turned square to it, and a leg through an obstacle's centre (no side to
+    /// prefer) tries both sides. A revealed trap dead ahead in a corridor pushed the bend 2.7 y
+    /// further down the corridor instead of round the trap (Pilgrim's Traverse, 2026-11-21).</param>
     private static bool TryPad(DtNavMeshQuery query, IDtQueryFilter filter,
-        ObstacleIndex solids, Vector3 point, float pad, out Vector3 result)
+        ObstacleIndex solids, Vector3 point, float pad, out Vector3 result, Vector3? along = null)
     {
         result = point;
         query.FindNearestPoly(point.SystemToRecast(), new(2, 4, 2), filter, out var polyRef, out _, out _);
@@ -235,30 +246,43 @@ public static class PathPadding
         // hitNormal points from the wall towards us, so it is the direction of escape. Flatten
         // it: pushing along Y would lift the route off the floor.
         var away = obstacleDist < wallDist ? fromObstacle : new Vector3(normal.X, 0, normal.Z);
-        if (away.LengthSquared() < 1e-6f)
-            return true; // no usable direction (enclosed); leave the point alone
-        away = Vector3.Normalize(away);
-
-        // Try the full correction first, then shorter ones. A narrow corridor cannot give the
-        // full pad, but half of it is still better than none.
-        foreach (var fraction in new[] { 1f, 0.66f, 0.33f })
+        Vector3[] directions = [away];
+        if (along is { } leg && new Vector3(leg.X, 0, leg.Z) is var flat && flat.LengthSquared() > 1e-6f)
         {
-            var candidate = point + away * ((pad - dist) * fraction);
-            // The moved point must stay on the mesh, and stay on *walkable* mesh - snapping
-            // with a tight extent keeps it from teleporting onto a neighbouring surface.
-            query.FindNearestPoly(candidate.SystemToRecast(), new(0.5f, 2, 0.5f), filter,
-                out var newRef, out var snapped, out _);
-            if (newRef == 0)
-                continue;
-            var landed = snapped.RecastToSystem();
-            if (query.FindDistanceToWall(newRef, landed.SystemToRecast(), WallSearchRadius, filter,
-                    out var newWall, out _, out _).Failed())
-                continue;
-            var newDist = MathF.Min(newWall, ObstacleClearance(solids, landed, out _));
-            if (newDist <= dist)
-                continue; // no better off; a move that does not help is a move that adds risk
-            result = landed;
-            return true;
+            flat = Vector3.Normalize(flat);
+            var square = away - Vector3.Dot(away, flat) * flat;
+            var side = new Vector3(-flat.Z, 0, flat.X);
+            directions = square.LengthSquared() > 0.04f ? [square] : [side, -side];
+        }
+
+        var bestDist = dist;
+        foreach (var direction in directions)
+        {
+            if (direction.LengthSquared() < 1e-6f)
+                continue; // no usable direction (enclosed); leave the point alone
+            var unit = Vector3.Normalize(direction);
+            // Try the full correction first, then shorter ones. A narrow corridor cannot give the
+            // full pad, but half of it is still better than none.
+            foreach (var fraction in new[] { 1f, 0.66f, 0.33f })
+            {
+                var candidate = point + unit * ((pad - dist) * fraction);
+                // The moved point must stay on the mesh, and stay on *walkable* mesh - snapping
+                // with a tight extent keeps it from teleporting onto a neighbouring surface.
+                query.FindNearestPoly(candidate.SystemToRecast(), new(0.5f, 2, 0.5f), filter,
+                    out var newRef, out var snapped, out _);
+                if (newRef == 0)
+                    continue;
+                var landed = snapped.RecastToSystem();
+                if (query.FindDistanceToWall(newRef, landed.SystemToRecast(), WallSearchRadius, filter,
+                        out var newWall, out _, out _).Failed())
+                    continue;
+                var newDist = MathF.Min(newWall, ObstacleClearance(solids, landed, out _));
+                if (newDist <= bestDist)
+                    continue; // no better off; a move that does not help is a move that adds risk
+                bestDist = newDist;
+                result = landed;
+                break; // the longest step this side allows; the other side may still do better
+            }
         }
         return true;
     }

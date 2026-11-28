@@ -71,6 +71,11 @@ public static class LayoutList
                             };
                             if (filter == null || asset.Contains(filter, StringComparison.OrdinalIgnoreCase))
                                 Console.WriteLine($"  {obj.AssetType,-12} {Fmt(pos)}  {d,5:f1}m  instance {obj.InstanceId,-9} {asset}  [{lgbName}/{layer.Name}]");
+                            // what the mesh can know about a bg part: its collider, and whether the file is there
+                            if (obj.Object is LayerCommon.BGInstanceObject bgo && (filter == null || asset.Contains(filter, StringComparison.OrdinalIgnoreCase)))
+                                Console.WriteLine($"               collider {bgo.CollisionType}, pcb '{bgo.CollisionAssetPath}'"
+                                    + (bgo.CollisionAssetPath is { Length: > 0 } pcb ? (game.FileExists(pcb) ? " (present)" : " (MISSING)") : "")
+                                    + $", scale ({obj.Transform.Scale.X:f2}, {obj.Transform.Scale.Y:f2}, {obj.Transform.Scale.Z:f2}), rotation ({obj.Transform.Rotation.X:f4}, {obj.Transform.Rotation.Y:f4}, {obj.Transform.Rotation.Z:f4})");
                             Detail(obj);
                             continue;
                         }

@@ -425,12 +425,46 @@ public sealed partial class ZoneService
             : new Response { Id = req.Id, Ok = true, Result = Results.MeshNotReady };
     }
 
+    /// <summary>A follower rode a Cosmoliner line, or walked into its trigger and was not carried.
+    /// Which lines run is community progress the layout cannot tell, so one that did not carry
+    /// anyone is left out of routes for <see cref="LineDownFor"/>; one that did is back in.</summary>
+    private Response ReportRide(Request req, Vector3 from, Vector3 to, bool success)
+    {
+        LoadedZone? zone;
+        lock (_lock)
+            _zones.TryGetValue(req.CacheKey!, out zone);
+        var line = zone?.Transit?.Hops
+            .Where(h => Vector3.Distance(h.Entry, from) <= 10 && Vector3.Distance(h.Exit, to) <= 10)
+            .OrderBy(h => Vector3.Distance(h.Entry, from) + Vector3.Distance(h.Exit, to))
+            .Select(h => (TransitHop?)h).FirstOrDefault();
+        if (zone == null || line is not { } hop)
+            return Error(req, "no Cosmoliner line starts and ends there");
+        if (success)
+        {
+            if (zone.LinesDown.TryRemove(hop.Id, out _))
+                Console.WriteLine($"'{zone.Key}': Cosmoliner line {hop.Id} carried a rider - back in routes");
+        }
+        else
+        {
+            zone.LinesDown[hop.Id] = DateTime.UtcNow + LineDownFor;
+            Console.WriteLine($"'{zone.Key}': Cosmoliner line {hop.Id} at ({hop.Entry.X:f0}, {hop.Entry.Y:f0}, {hop.Entry.Z:f0}) "
+                + $"did not carry its rider - left out of routes for {LineDownFor.TotalMinutes:0} min");
+        }
+        return new Response { Id = req.Id, Ok = true, Result = Results.Ok };
+    }
+
+    /// <summary>How long a line that did not carry its rider stays out of routes. Long enough not to
+    /// be tried again on the next re-path, short enough that a line built meanwhile comes back.</summary>
+    private static readonly TimeSpan LineDownFor = TimeSpan.FromMinutes(30);
+
     private Response ReportTraversal(Request req)
     {
         if (req.From is not { Length: 3 } from || req.To is not { Length: 3 } to)
             return Error(req, "from and to must be [x, y, z]");
         if (KeyToPath(req.CacheKey) == null)
             return Error(req, "cacheKey required");
+        if (req.Mode == "ride")
+            return ReportRide(req, Vec(from)!.Value, Vec(to)!.Value, req.Success ?? false);
 
         var report = new TraversalReport
         {

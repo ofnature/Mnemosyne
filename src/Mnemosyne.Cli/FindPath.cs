@@ -13,7 +13,7 @@ namespace Mnemosyne.Cli;
 // meshNotReady while the volume loads off-request, so this polls the way a consumer should and
 // prints every attempt with its cost.
 //
-// usage: Mnemosyne.Cli findpath <zone-substring> <fromX> <fromY> <fromZ> <toX> <toY> <toZ> [fly] [--repeat N]
+// usage: Mnemosyne.Cli findpath <zone-substring> <fromX> <fromY> <fromZ> <toX> <toY> <toZ> [fly] [--repeat N] [--obstacle x,y,z,r ...] [--avoid x,y,z,r ...]
 public static class FindPath
 {
     public static int Run(string[] args)
@@ -22,7 +22,7 @@ public static class FindPath
             || !float.TryParse(args[4], out var fz) || !float.TryParse(args[5], out var tx)
             || !float.TryParse(args[6], out var ty) || !float.TryParse(args[7], out var tz))
         {
-            Console.WriteLine("usage: findpath <zone-substring> <fromX> <fromY> <fromZ> <toX> <toY> <toZ> [fly] [--repeat N]");
+            Console.WriteLine("usage: findpath <zone-substring> <fromX> <fromY> <fromZ> <toX> <toY> <toZ> [fly] [--repeat N] [--obstacle x,y,z,r ...] [--avoid x,y,z,r ...]");
             return 1;
         }
 
@@ -50,6 +50,14 @@ public static class FindPath
             From = [fx, fy, fz],
             To = [tx, ty, tz],
             Fly = fly,
+            // --obstacle x,y,z,r (repeatable): cylinders this request pads round, as Ariadne sends revealed traps
+            Obstacles = args.Select((a, i) => (a, i)).Where(p => p.a == "--obstacle" && p.i + 1 < args.Length)
+                .Select(p => args[p.i + 1].Split(',').Select(v => float.Parse(v, System.Globalization.CultureInfo.InvariantCulture)).ToArray())
+                .ToArray() is { Length: > 0 } obs ? obs : null,
+            // --avoid x,y,z,r (repeatable): soft circles, as Ariadne sends hunt marks and likely traps
+            Avoid = args.Select((a, i) => (a, i)).Where(p => p.a == "--avoid" && p.i + 1 < args.Length)
+                .Select(p => args[p.i + 1].Split(',').Select(v => float.Parse(v, System.Globalization.CultureInfo.InvariantCulture)).ToArray())
+                .ToArray() is { Length: > 0 } av ? av : null,
         };
 
         var total = Stopwatch.StartNew();
@@ -95,6 +103,8 @@ public static class FindPath
         var why = p.Ok || string.IsNullOrEmpty(p.Error) ? "" : $"   why: {p.Error}";
         var eta = p.EtaSeconds is { } e ? $"   eta {e:f1}s" : "";
         var legs = p.Legs is { Count: > 0 } l ? $"   legs {string.Join(">", l.Select(x => x.Mode))}" : "";
-        return $"ok={p.Ok} result={p.Result ?? "(none)"} partial={p.Partial} waypoints={p.Waypoints?.Length ?? 0}{nearest}{eta}{legs}{why}";
+        var wps = p.Waypoints is { Length: > 0 } w && Environment.GetEnvironmentVariable("FINDPATH_WPS") == "1"
+            ? "\n    " + string.Join("\n    ", w.Select(v => $"({v[0]:f1}, {v[1]:f1}, {v[2]:f1})")) : "";
+        return $"ok={p.Ok} result={p.Result ?? "(none)"} partial={p.Partial} waypoints={p.Waypoints?.Length ?? 0}{nearest}{eta}{legs}{why}{wps}";
     }
 }
