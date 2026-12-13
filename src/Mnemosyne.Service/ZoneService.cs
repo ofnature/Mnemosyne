@@ -610,6 +610,8 @@ public sealed partial class ZoneService
 
     private Response NoteFailedRoute(Response response, Request req, int clientId)
     {
+        if (response is FindPathResponse { Partial: false } walked && walked.Result is null or Results.Ok or Results.AvoidIgnored)
+            NoteDetour(walked, req, clientId);
         if (response is not FindPathResponse route || (route.Result is null or Results.Ok && !route.Partial))
             return response;
         if (req.To is not { Length: 3 } to || req.From is not { Length: 3 } from)
@@ -638,6 +640,50 @@ public sealed partial class ZoneService
             + (route.Waypoints is { Length: > 0 } w ? $", ends {P(w[^1])}" : "")
             + $" [{req.CacheKey}]");
         return response;
+    }
+
+    // ---- routes that wander -----------------------------------------------------------------
+    // A route that succeeds is never logged, so "it walked a giant U to reach a mob" (Korha,
+    // Hydatos, 2026-12-12) left nothing to replay: Ariadne writes no log to disk on three of the
+    // four clients. A walking route over 1.25x the straight line plus 3 y (an L is 1.4x) is logged with its
+    // waypoints, once per client and yalm-rounded target per 10 s like the failures above.
+    private readonly Dictionary<(int Client, int X, int Y, int Z), long> _detourSeen = [];
+    private const float DetourRatio = 1.25f;
+    private const float DetourSlack = 3f;
+    private const int DetourMaxPoints = 24;
+
+    private void NoteDetour(FindPathResponse route, Request req, int clientId)
+    {
+        if (req.Fly == true || route.Waypoints is not { Length: >= 3 } wps || req.From is not { Length: 3 } from || req.To is not { Length: 3 } to)
+            return;
+        if (route.Legs is { Count: > 1 })
+            return; // a Cosmoliner ride or a flight: long by design, and logged as such
+        var straight = MathF.Sqrt((to[0] - from[0]) * (to[0] - from[0]) + (to[2] - from[2]) * (to[2] - from[2]));
+        var length = 0f;
+        for (int i = 1; i < wps.Length; ++i)
+            length += Vector3.Distance(new(wps[i - 1][0], wps[i - 1][1], wps[i - 1][2]), new(wps[i][0], wps[i][1], wps[i][2]));
+        if (length <= straight * DetourRatio + DetourSlack)
+            return;
+
+        var key = (clientId, (int)MathF.Round(to[0]), (int)MathF.Round(to[1]), (int)MathF.Round(to[2]));
+        var now = Environment.TickCount64;
+        lock (_detourSeen)
+        {
+            if (_detourSeen.TryGetValue(key, out var last) && now - last < FailedRouteQuietMs)
+                return;
+            _detourSeen[key] = now;
+            if (_detourSeen.Count > 4096)
+                _detourSeen.Clear();
+        }
+
+        string? who;
+        lock (_gameStateLock)
+            who = _gameStates.TryGetValue(clientId, out var state) ? state.Character : null;
+        static string P(float[] v) => $"({v[0]:f1}, {v[1]:f1}, {v[2]:f1})";
+        var points = string.Join(" ", wps.Take(DetourMaxPoints).Select(P)) + (wps.Length > DetourMaxPoints ? $" ... +{wps.Length - DetourMaxPoints}" : "");
+        Console.WriteLine($"findPath [detour {length / MathF.Max(straight, 0.1f):f1}x] {who ?? $"client {clientId}"}: {P(from)} -> {P(to)}, "
+            + $"{length:f0} y walked for {straight:f0} y straight{(route.Result == Results.AvoidIgnored ? " (avoidIgnored)" : "")}"
+            + $" [{req.CacheKey}]: {points}");
     }
 
     // latest game state pushed by Ariadne (updateGameState); consumed by the viewer (getGameState)
