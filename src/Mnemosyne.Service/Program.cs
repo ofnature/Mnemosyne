@@ -18,6 +18,7 @@ if (!isPrimary)
 
 using var serviceLog = ServicePresence.TeeConsoleToLog();
 ServicePresence.StampExePath();
+ZoneService.DropOutdatedCopies();
 
 var service = new ZoneService();
 var cts = new CancellationTokenSource();

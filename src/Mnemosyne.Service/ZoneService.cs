@@ -264,7 +264,101 @@ public sealed partial class ZoneService
         if (vnav != null && IsCurrentMeshFile(vnav))
             return vnav;
         var built = BuiltPathFor(cacheKey);
-        return built != null && IsCurrentMeshFile(built) ? built : null;
+        if (built == null || !IsCurrentMeshFile(built))
+            return null;
+        if (IsOutdatedBuild(built))
+            StartRefresh(cacheKey!, built); // served as it is until the new one lands
+        return built;
+    }
+
+    // ---- meshes an older builder made, rebuilt on first use ---------------------------------
+    // A builder fix reaches only the zones built after it: revision 3's missing fences were in
+    // 114 stored meshes (2026-12-21). The rebuild runs beside normal builds and reports no
+    // progress, because the zone is served throughout; GetOrLoad picks up the new file.
+    private string? _refreshingKey;
+
+    private static bool IsOutdatedBuild(string builtPath) =>
+        StoredRevision(builtPath) < Mnemosyne.Builder.ZoneBuilder.Revision;
+
+    private void StartRefresh(string cacheKey, string builtPath)
+    {
+        if (_sqpackDir is not { } sqpack || ZoneNames.Lookup(cacheKey)?.Bg is not { Length: > 0 } bgPath)
+            return;
+        lock (_buildLock)
+        {
+            if (_refreshingKey != null || !IsOutdatedBuild(builtPath)
+                || (_buildFailures.TryGetValue(cacheKey, out var failedAt) && Environment.TickCount64 - failedAt < BuildRetryCooldownMs))
+                return;
+            _refreshingKey = cacheKey;
+        }
+        new Thread(() =>
+        {
+            try
+            {
+                Console.WriteLine($"'{cacheKey}': built by an older builder - rebuilding, serving the old mesh meanwhile");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var navmesh = Mnemosyne.Builder.ZoneBuilder.BuildAuto(sqpack, bgPath);
+                DropCopies([builtPath]);
+                SaveMesh(navmesh, builtPath);
+                Console.WriteLine($"rebuilt '{cacheKey}' in {sw.Elapsed.TotalSeconds:f1} s -> {builtPath}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"rebuild failed for '{cacheKey}': {ex.Message} - still serving the old mesh");
+                lock (_buildLock)
+                    _buildFailures[cacheKey] = Environment.TickCount64;
+            }
+            finally
+            {
+                lock (_buildLock)
+                    _refreshingKey = null;
+            }
+        }) { IsBackground = true, Name = $"refresh {cacheKey}" }.Start();
+    }
+
+    /// <summary>Remove copies of outdated builds from vnavmesh's cache. Ariadne once seeded our
+    /// builds there, and that cache outranks the built store, so a copy would hide the rebuild
+    /// for good. Run before serving, while the outdated originals are still there to compare.</summary>
+    public static void DropOutdatedCopies()
+    {
+        if (Directory.Exists(BuiltDirectory))
+            DropCopies(Directory.GetFiles(BuiltDirectory, "*.navmesh").Where(IsOutdatedBuild));
+    }
+
+    private static void DropCopies(IEnumerable<string> builds)
+    {
+        if (!Directory.Exists(MeshCache.DefaultDirectory))
+            return;
+        var originals = builds.ToLookup(p => new FileInfo(p).Length);
+        if (originals.Count == 0)
+            return;
+        foreach (var file in new DirectoryInfo(MeshCache.DefaultDirectory).GetFiles("*.navmesh"))
+        {
+            if (!originals.Contains(file.Length))
+                continue;
+            try
+            {
+                var bytes = File.ReadAllBytes(file.FullName);
+                if (!originals[file.Length].Any(p => File.ReadAllBytes(p).AsSpan().SequenceEqual(bytes)))
+                    continue;
+                file.Delete();
+                Console.WriteLine($"dropped '{file.Name}' from vnavmesh's cache: a copy of an outdated build");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"could not drop '{file.Name}' from vnavmesh's cache: {ex.Message}");
+            }
+        }
+    }
+
+    private static void SaveMesh(global::Navmesh.Navmesh navmesh, string path)
+    {
+        var temp = path + ".tmp";
+        using (var stream = File.Create(temp))
+        using (var writer = new BinaryWriter(stream))
+            navmesh.Serialize(writer);
+        File.Move(temp, path, true);
+        File.WriteAllText(RevisionPathFor(path), Mnemosyne.Builder.ZoneBuilder.Revision.ToString());
     }
 
     /// <summary>Start a build for this key if one is possible and none is running, and
@@ -359,12 +453,7 @@ public sealed partial class ZoneService
                     : Mnemosyne.Builder.ZoneBuilder.BuildAuto(_sqpackDir, bgPath!,
                     (done, total) => _buildProgress = total > 0 ? (float)done / total : 0);
                 Directory.CreateDirectory(BuiltDirectory);
-                var temp = builtPath + ".tmp";
-                using (var stream = File.Create(temp))
-                using (var writer = new BinaryWriter(stream))
-                    navmesh.Serialize(writer);
-                File.Move(temp, builtPath, true);
-                File.WriteAllText(RevisionPathFor(builtPath), Mnemosyne.Builder.ZoneBuilder.Revision.ToString());
+                SaveMesh(navmesh, builtPath);
                 Console.WriteLine($"built '{cacheKey}' in {sw.Elapsed.TotalSeconds:f1} s -> {builtPath}");
                 return builtPath;
             }

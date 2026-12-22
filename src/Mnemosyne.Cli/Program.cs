@@ -247,6 +247,7 @@ if (args.Length > 0 && args[0] == "build")
         using (var plainStream = File.Create(plainPath))
         using (var plainWriter = new BinaryWriter(plainStream))
             built.Serialize(plainWriter);
+        File.WriteAllText(plainPath + ".rev", Mnemosyne.Builder.ZoneBuilder.Revision.ToString());
         Console.WriteLine($"saved: {plainPath} ({new FileInfo(plainPath).Length / 1024.0 / 1024.0:f1} MB)");
         return 0;
     }
@@ -312,6 +313,7 @@ if (args.Length > 0 && args[0] == "build")
     using (var stream = File.Create(outPath))
     using (var writer = new BinaryWriter(stream))
         built.Serialize(writer);
+    File.WriteAllText(outPath + ".rev", Mnemosyne.Builder.ZoneBuilder.Revision.ToString()); // without it the service rebuilds this file
     Console.WriteLine($"saved: {outPath} ({new FileInfo(outPath).Length / 1024.0 / 1024.0:f1} MB)");
     Console.WriteLine(bs.Polys > rs.Polys / 2 && pBuilt != null ? "BUILD TEST PASSED (sane vs reference)" : "BUILD TEST: check results above");
     return 0;

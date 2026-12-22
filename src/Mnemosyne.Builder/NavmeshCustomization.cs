@@ -27,7 +27,7 @@ public class NavmeshCustomization
 	public NavmeshSettings Settings = new();
 
 	public virtual bool IsFlyingSupported(SceneDefinition definition) => FlyingSupportedResolver?.Invoke(definition.TerritoryID) ?? false; // patched for Mnemosyne: injected (Lumina sheet lookup lives in the builder host)
-    public static Func<uint, bool>? FlyingSupportedResolver;
+    [ThreadStatic] public static Func<uint, bool>? FlyingSupportedResolver; // per thread: a solid audit must not answer for a build running beside it
 
 	// this is a customization point to add or remove colliders in the scene
 	public virtual void CustomizeScene(SceneExtractor scene) { }

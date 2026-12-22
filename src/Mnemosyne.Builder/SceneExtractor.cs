@@ -11,7 +11,7 @@ namespace Navmesh;
 public class SceneExtractor
 {
 	// patched for Mnemosyne: file access injected by the builder host (Lumina sqpack reader)
-	public static Func<string, byte[]?>? FileReader;
+	[ThreadStatic] public static Func<string, byte[]?>? FileReader; // per thread: each build and audit reads through its own GameData
 
 	[Flags]
 	public enum MeshType
