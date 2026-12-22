@@ -138,9 +138,11 @@ public static unsafe class LgbSceneReader
                 var bg = (FileLayerGroupInstanceBgPart*)inst;
                 var matId = ((ulong)bg->MaterialIdHigh << 32) | bg->MaterialIdLow;
                 var matMask = ((ulong)bg->MaterialMaskHigh << 32) | bg->MaterialMaskLow;
-                if (bg->ColliderType == FileLayerGroupInstanceBgPart.Collider.Analytic && bg->ColliderAnalyticData != null)
+                if (bg->ColliderType == FileLayerGroupInstanceBgPart.Collider.Analytic && bg->OffsetColliderAnalyticData != 0)
                 {
-                    var analytic = bg->ColliderAnalyticData;
+                    // Not bg->ColliderAnalyticData: it is null for a negative offset, and identical parts
+                    // share one shape by pointing back at it (most of a zone's fences).
+                    var analytic = (FileLayerGroupAnalyticCollider*)((byte*)bg + bg->OffsetColliderAnalyticData);
                     var shapeTransform = MakeTransform(analytic->Transform, null);
                     shapeTransform.Type = (int)analytic->ColliderType; // SceneExtractor reads the type from here
                     uint crc = ctx.NextCrc++;
