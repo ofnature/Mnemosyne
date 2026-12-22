@@ -340,6 +340,48 @@ public sealed class MeshPathfinder(DtNavMesh mesh)
         return true;
     }
 
+    /// <summary>Where to stand for something in a closed pocket - a merchant behind a stall's
+    /// counter: the closest point within <paramref name="range"/> on a larger island than the one
+    /// `to` is in, links included. Null when there is none, which is every ordinary target, and
+    /// when <paramref name="from"/> stands in the pocket too.</summary>
+    public Vector3? ApproachPoint(Vector3 from, Vector3 to, float range, IReadOnlyList<OverrideLink> links)
+    {
+        BuildIslands();
+        if (!_islandOf!.TryGetValue(NearestPolyRef(to), out var pocket))
+            return null;
+        var parent = UnionIslands(links);
+        int Size(int root) => Enumerable.Range(0, _islandPolys!.Count).Where(i => IslandRoot(parent, i) == root).Sum(i => _islandPolys[i].Count);
+        var pocketRoot = IslandRoot(parent, pocket);
+        if (_islandOf.TryGetValue(NearestOnMesh(from, new(0.5f, 1f, 0.5f)).Ref, out var start) && IslandRoot(parent, start) == pocketRoot)
+            return null;
+        var pocketSize = Size(pocketRoot);
+
+        var near = new PolyCollector();
+        _query.QueryPolygons(to.SystemToRecast(), new Vector3(range).SystemToRecast(), _filter, near);
+        Vector3? best = null;
+        var bestDistance = range;
+        var larger = new Dictionary<int, bool>();
+        foreach (var polyRef in near.Refs)
+        {
+            if (!_islandOf.TryGetValue(polyRef, out var island) || IslandRoot(parent, island) is var root && root == pocketRoot)
+                continue;
+            if (!larger.TryGetValue(root, out var isLarger))
+                larger[root] = isLarger = Size(root) > pocketSize;
+            if (!isLarger || _query.ClosestPointOnPoly(polyRef, to.SystemToRecast(), out var closest, out _).Failed())
+                continue;
+            var point = closest.RecastToSystem();
+            if (Vector3.Distance(point, to) is var distance && distance <= bestDistance)
+                (best, bestDistance) = (point, distance);
+        }
+        return best;
+    }
+
+    private sealed class PolyCollector : IDtPolyQuery
+    {
+        public readonly List<long> Refs = [];
+        public void Process(DtMeshTile tile, DtPoly poly, long refs) => Refs.Add(refs);
+    }
+
     /// <summary>Closest walkable point, to <paramref name="to"/>, among every island merged
     /// with the start's. Cheap poly centres pick the handful of candidates; the exact
     /// closest-point pass runs on those, so the answer is a real point on a real poly

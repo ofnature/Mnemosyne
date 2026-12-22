@@ -35,6 +35,9 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
     public const float DismountSeconds = 1.0f;
     private const float AscendStep = 4f;
     private const float MinClearHeight = 8f;   // ground clutter band you rise through anyway
+    private const float LowRoofHeight = 2f;    // a landing checks for awnings and canopies from here
+    private const float LowRoofStep = 1f;
+    private const float LandingSlide = 15f;    // how far short of the goal a landing may move for one
     private const float CruiseHeight = 32f;    // altitude the flight legs use
 
     /// <summary>Why the air-assisted option was rejected (diagnostics).</summary>
@@ -98,6 +101,16 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
             return null;
         }
 
+        // Open sky is judged from the clutter band up, and a tent's canopy hangs below that: a
+        // flight to the merchant under it ended on its roof, unable to dismount (Camp Dragonhead,
+        // 2026-12-21). Land a little earlier on the route instead, clear of the canopy.
+        if (walkLeg != null && !HasClearSky(route[landingIdx], LowRoofHeight)
+            && LandingBefore(route, takeoffIdx, landingIdx) is { } early)
+        {
+            route = [.. route[..early.Index], early.Point, .. route[early.Index..]];
+            landingIdx = early.Index;
+        }
+
         var takeoffGround = route[takeoffIdx];
         var landingGround = route[landingIdx];
         var air = flight.FindPath(takeoffGround + new Vector3(0, CruiseHeight, 0),
@@ -139,12 +152,33 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
         return new(legs, seconds, summary);
     }
 
-    // is the sky above p open from the clutter band up to cruise altitude?
-    private bool HasClearSky(Vector3 p)
+    // The last point on the route before the landing with nothing at all overhead, looking back no
+    // further than LandingSlide; Index is where it goes into the route.
+    private (int Index, Vector3 Point)? LandingBefore(List<Vector3> route, int takeoffIdx, int landingIdx)
+    {
+        var back = 0f;
+        for (var i = landingIdx; i > takeoffIdx; --i)
+        {
+            var length = Vector3.Distance(route[i], route[i - 1]);
+            for (var d = 0.5f; d < length; d += 0.5f)
+            {
+                if (back + d > LandingSlide)
+                    return null;
+                var p = Vector3.Lerp(route[i], route[i - 1], d / length);
+                if (HasClearSky(p, LowRoofHeight))
+                    return (i, p);
+            }
+            back += length;
+        }
+        return null;
+    }
+
+    // is the sky above p open from `lowest` (the clutter band) up to cruise altitude?
+    private bool HasClearSky(Vector3 p, float lowest = MinClearHeight)
     {
         if (flight == null)
             return false;
-        for (float h = MinClearHeight; h <= CruiseHeight; h += AscendStep)
+        for (float h = lowest; h <= CruiseHeight; h += h < MinClearHeight ? LowRoofStep : AscendStep)
         {
             int leaf = flight.Nav.LeafAt(p + new Vector3(0, h, 0));
             if (leaf < 0 || flight.Nav.Nodes[leaf].State != FlightNav.StateEmpty)
