@@ -136,6 +136,10 @@ public sealed class FlightNav
         return current;
     }
 
+    /// <summary>Empty at the volume's own 2 m resolution. Leaves are coarser, and one that touches
+    /// the ground reads as solid, so they cannot tell a low roof from the floor under it.</summary>
+    public bool IsEmptyAt(Vector3 p) => _volume.FindLeafVoxel(p).empty;
+
     /// <summary>All empty leaves sharing (part of) the given face of node <paramref name="leaf"/>.
     /// Directions: 0=-X 1=+X 2=-Y 3=+Y 4=-Z 5=+Z.</summary>
     public void CollectFaceNeighbors(int leaf, int direction, List<int> results)

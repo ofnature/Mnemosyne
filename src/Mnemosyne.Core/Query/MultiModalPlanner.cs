@@ -35,8 +35,9 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
     public const float DismountSeconds = 1.0f;
     private const float AscendStep = 4f;
     private const float MinClearHeight = 8f;   // ground clutter band you rise through anyway
-    private const float LowRoofHeight = 2f;    // a landing checks for awnings and canopies from here
+    private const float LowRoofHeight = 3f;    // a landing checks for awnings and canopies from here
     private const float LowRoofStep = 1f;
+    private const float LandingRoom = 2f;      // open space a mount needs on every side to come down
     private const float LandingSlide = 15f;    // how far short of the goal a landing may move for one
     private const float CruiseHeight = 32f;    // altitude the flight legs use
 
@@ -103,9 +104,13 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
 
         // Open sky is judged from the clutter band up, and a tent's canopy hangs below that: a
         // flight to the merchant under it ended on its roof, unable to dismount (Camp Dragonhead,
-        // 2026-12-21). Land a little earlier on the route instead, clear of the canopy.
-        if (walkLeg != null && !HasClearSky(route[landingIdx], LowRoofHeight)
-            && LandingBefore(route, takeoffIdx, landingIdx) is { } early)
+        // 2026-12-21). Land a little earlier on the route instead, clear of the canopy - and of its
+        // edge, which caught a mount coming down right beside it (Buscarron's Druthers, 2026-12-24).
+        // With no such room nearby, open sky over the point itself still beats landing on a roof.
+        if (walkLeg != null && !HasLandingRoom(route[landingIdx])
+            && (LandingBefore(route, takeoffIdx, landingIdx, HasLandingRoom)
+                ?? (HasClearSky(route[landingIdx], LowRoofHeight) ? null
+                    : LandingBefore(route, takeoffIdx, landingIdx, p => HasClearSky(p, LowRoofHeight)))) is { } early)
         {
             route = [.. route[..early.Index], early.Point, .. route[early.Index..]];
             landingIdx = early.Index;
@@ -152,9 +157,10 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
         return new(legs, seconds, summary);
     }
 
-    // The last point on the route before the landing with nothing at all overhead, looking back no
-    // further than LandingSlide; Index is where it goes into the route.
-    private (int Index, Vector3 Point)? LandingBefore(List<Vector3> route, int takeoffIdx, int landingIdx)
+    // The last point on the route before the landing that is clear, looking back no further than
+    // LandingSlide; Index is where it goes into the route.
+    private static (int Index, Vector3 Point)? LandingBefore(List<Vector3> route, int takeoffIdx, int landingIdx,
+        Func<Vector3, bool> clear)
     {
         var back = 0f;
         for (var i = landingIdx; i > takeoffIdx; --i)
@@ -165,12 +171,26 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
                 if (back + d > LandingSlide)
                     return null;
                 var p = Vector3.Lerp(route[i], route[i - 1], d / length);
-                if (HasClearSky(p, LowRoofHeight))
+                if (clear(p))
                     return (i, p);
             }
             back += length;
         }
         return null;
+    }
+
+    // Nothing overhead at p, nor within a mount's reach on any side of it.
+    private bool HasLandingRoom(Vector3 p)
+    {
+        if (!HasClearSky(p, LowRoofHeight))
+            return false;
+        for (var i = 0; i < 8; ++i)
+        {
+            var (sin, cos) = MathF.SinCos(i * MathF.PI / 4);
+            if (!HasClearSky(p + new Vector3(cos * LandingRoom, 0, sin * LandingRoom), LowRoofHeight))
+                return false;
+        }
+        return true;
     }
 
     // is the sky above p open from `lowest` (the clutter band) up to cruise altitude?
@@ -180,6 +200,12 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
             return false;
         for (float h = lowest; h <= CruiseHeight; h += h < MinClearHeight ? LowRoofStep : AscendStep)
         {
+            if (h < MinClearHeight)
+            {
+                if (!flight.Nav.IsEmptyAt(p + new Vector3(0, h, 0)))
+                    return false;
+                continue;
+            }
             int leaf = flight.Nav.LeafAt(p + new Vector3(0, h, 0));
             if (leaf < 0 || flight.Nav.Nodes[leaf].State != FlightNav.StateEmpty)
                 return false;
