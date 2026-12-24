@@ -370,11 +370,14 @@ public sealed class MeshPathfinder(DtNavMesh mesh)
             if (!isLarger || _query.ClosestPointOnPoly(polyRef, to.SystemToRecast(), out var closest, out _).Failed())
                 continue;
             var point = closest.RecastToSystem();
-            if (Vector3.Distance(point, to) is var distance && distance <= bestDistance)
+            if (MathF.Abs(point.Y - to.Y) <= ApproachRise
+                && Vector3.Distance(point, to) is var distance && distance <= bestDistance)
                 (best, bestDistance) = (point, distance);
         }
         return best;
     }
+
+    private const float ApproachRise = 2f; // a counter or a step, not the roof over the target
 
     private sealed class PolyCollector : IDtPolyQuery
     {

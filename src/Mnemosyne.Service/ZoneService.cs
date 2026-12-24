@@ -950,12 +950,13 @@ public sealed partial class ZoneService
                 if (LoadVolumeInBackground(zone))
                     return Error(req, "volume loading", Results.MeshNotReady);
 
-                // A target in a closed pocket has no ground route to land along, so the flight went
-                // for the exact spot: the canopy over a merchant's stall (Camp Dragonhead, 2026-12-21).
-                // Land where the caller's tolerance already allows instead.
-                if (req.Tolerance is { } near and > 0
-                    && zone.Pathfinder.ApproachPoint(from, to, near, zone.Overrides.Links) is { } beside)
-                    to = beside;
+                var asked = to;
+                if (zone.Volume != null)
+                {
+                    zone.Flight ??= new FlightPathfinder(zone.Volume);
+                    to = new MultiModalPlanner(zone.Pathfinder, zone.Flight)
+                        .Destination(from, to, req.Tolerance ?? 0, zone.Overrides.Links);
+                }
 
                 // Plan the whole trip, not just the flight. The ad-hoc version flew until
                 // the volume search gave up and walked from wherever that happened to be -
@@ -971,7 +972,8 @@ public sealed partial class ZoneService
                     {
                         zone.Flight ??= new FlightPathfinder(zone.Volume);
                         var planner = new MultiModalPlanner(zone.Pathfinder, zone.Flight);
-                        var plan = planner.Plan(from, to, planGround, planFly, zone.Overrides.Links);
+                        var plan = planner.Plan(from, to, planGround, planFly, zone.Overrides.Links)
+                            ?? (to != asked ? planner.Plan(from, asked, planGround, planFly, zone.Overrides.Links) : null);
                         if (plan != null)
                         {
                             var route = plan.Flatten();

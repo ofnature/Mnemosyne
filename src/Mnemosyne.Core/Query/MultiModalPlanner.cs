@@ -39,10 +39,23 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
     private const float LowRoofStep = 1f;
     private const float LandingRoom = 2f;      // open space a mount needs on every side to come down
     private const float LandingSlide = 15f;    // how far short of the goal a landing may move for one
+    private const float CounterReach = 5f;     // how far beside a roofed-over pocket to stop: across a shop counter
     private const float CruiseHeight = 32f;    // altitude the flight legs use
 
     /// <summary>Why the air-assisted option was rejected (diagnostics).</summary>
     public string AirReason { get; private set; } = "";
+
+    /// <summary>Where a trip to <paramref name="to"/> should really end. A target in a closed pocket
+    /// has no ground route to land along, so the flight went for the exact spot and ended on what
+    /// was over it: the canopy of a merchant's stall (Camp Dragonhead, 2026-12-21). Stop beside it
+    /// instead, as near as <paramref name="tolerance"/> allows - and under a roof at a counter's
+    /// reach even when the caller allows less, because the exact spot cannot be flown to anyway
+    /// (Wineport's merchant, 2026-12-24).</summary>
+    public Vector3 Destination(Vector3 from, Vector3 to, float tolerance, IReadOnlyList<OverrideLink> links)
+    {
+        var range = HasClearSky(to, LowRoofHeight) ? tolerance : MathF.Max(tolerance, CounterReach);
+        return range > 0 && ground.ApproachPoint(from, to, range, links) is { } beside ? beside : to;
+    }
 
     public TravelPlan? Plan(Vector3 from, Vector3 to, float groundSpeed, float flySpeed,
         IReadOnlyList<OverrideLink> links)
@@ -82,7 +95,9 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
             return null;
         }
 
-        var route = walkLeg?.Waypoints ?? [from, to]; // no ground route: gate-to-gate flight
+        // No ground route: land along the target's own side of the gap, or failing that fly gate to gate.
+        var arrival = walkLeg == null ? ArrivalRoute(from, to, links) : null;
+        var route = walkLeg?.Waypoints ?? arrival ?? [from, to];
         int takeoffIdx = -1, landingIdx = -1;
         for (int i = 0; i < route.Count; ++i)
             if (HasClearSky(route[i]))
@@ -96,7 +111,7 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
                 landingIdx = i;
                 break;
             }
-        if (takeoffIdx < 0 || landingIdx <= takeoffIdx)
+        if (takeoffIdx < 0 || landingIdx <= takeoffIdx || arrival != null && takeoffIdx > 0)
         {
             AirReason = takeoffIdx < 0 ? "no open sky along the route" : "open sky at only one point";
             return null;
@@ -107,10 +122,11 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
         // 2026-12-21). Land a little earlier on the route instead, clear of the canopy - and of its
         // edge, which caught a mount coming down right beside it (Buscarron's Druthers, 2026-12-24).
         // With no such room nearby, open sky over the point itself still beats landing on a roof.
-        if (walkLeg != null && !HasLandingRoom(route[landingIdx])
-            && (LandingBefore(route, takeoffIdx, landingIdx, HasLandingRoom)
+        var firstLanding = arrival != null ? 1 : takeoffIdx; // an arrival route's first stretch is the gap itself
+        if ((walkLeg != null || arrival != null) && !HasLandingRoom(route[landingIdx])
+            && (LandingBefore(route, firstLanding, landingIdx, HasLandingRoom)
                 ?? (HasClearSky(route[landingIdx], LowRoofHeight) ? null
-                    : LandingBefore(route, takeoffIdx, landingIdx, p => HasClearSky(p, LowRoofHeight)))) is { } early)
+                    : LandingBefore(route, firstLanding, landingIdx, p => HasClearSky(p, LowRoofHeight)))) is { } early)
         {
             route = [.. route[..early.Index], early.Point, .. route[early.Index..]];
             landingIdx = early.Index;
@@ -155,6 +171,16 @@ public sealed class MultiModalPlanner(MeshPathfinder ground, FlightPathfinder? f
             + $"mount + fly {flyLeg.Length:f0}m"
             + (tailLength > 1 ? $" + walk {tailLength:f0}m" : "");
         return new(legs, seconds, summary);
+    }
+
+    // The start, then the walk in to the target from the nearest ground to the start that joins it. Ground
+    // in two halves (Eastern La Noscea) left a far flight to a merchant indoors only the roof to aim at.
+    private List<Vector3>? ArrivalRoute(Vector3 from, Vector3 to, IReadOnlyList<OverrideLink> links)
+    {
+        if (ground.FindWalkPath(to, from, links) is not { Partial: true, Waypoints: [.., var near] })
+            return null;
+        return ground.FindWalkPath(near, to, links) is { Partial: false, Waypoints.Count: >= 2 } walk
+            ? [from, .. walk.Waypoints] : null;
     }
 
     // The last point on the route before the landing that is clear, looking back no further than
