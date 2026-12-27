@@ -217,6 +217,7 @@ public class NavmeshBuilder
         var rasterizer = new NavmeshRasterizer(shf, _walkableNormalThreshold, climbVoxels, _walkableHeightVoxels, Settings.Filtering.HasFlag(NavmeshSettings.Filter.Interiors), vox, Telemetry);
         rasterizer.Rasterize(Scene, SceneExtractor.MeshType.FileMesh | SceneExtractor.MeshType.CylinderMesh | SceneExtractor.MeshType.AnalyticShape, true, true); // rasterize normal geometry
         rasterizer.Rasterize(Scene, SceneExtractor.MeshType.Terrain | SceneExtractor.MeshType.AnalyticPlane, false, true); // rasterize terrain and bounding planes
+        rasterizer.Rasterize(Scene, SceneExtractor.MeshType.All, false, true, true); // water surfaces, where the bed is out of a step's reach
 
         // 2. perform a bunch of postprocessing on a heightfield
         if (raisedTile)
@@ -249,6 +250,7 @@ public class NavmeshBuilder
         var chf = RcCompacts.BuildCompactHeightfield(Telemetry, _walkableHeightVoxels, climbVoxels, shf);
         if (raisedTile)
             LimitClimbToRegions(chf);
+        CutRoundedSteps(chf, rasterizer, climbVoxels);
 
         // 4. mark spans that are too close to unwalkable as unwalkable, to account for actor's non-zero radius
         // this changes area of some spans from walkable to non-walkable
@@ -440,6 +442,40 @@ public class NavmeshBuilder
                 for (var span = shf.spans[x + z * shf.width]; span != 0; span = shf.Span(span).next, ++k)
                     if (where == null || where(x, z, shf.Span(span).smax))
                         shf.Span(span).area = areas[k];
+    }
+
+    // patched for Mnemosyne (2026-12-26): heights round up to whole voxels, so a step of up to a voxel more
+    // than the climb limit can pass as exactly the limit. A character stalls against it (the Lochs, a 0.57 y
+    // platform edge at (-601.8, 37.1, 397)). Checked against the unrounded heights, with 0.05 y to spare.
+    private void CutRoundedSteps(RcCompactHeightfield chf, NavmeshRasterizer rasterizer, int climbVoxels)
+    {
+        var limit = climbVoxels * chf.ch + 0.05f;
+        for (int z = 0; z < chf.height; ++z)
+        {
+            for (int x = 0; x < chf.width; ++x)
+            {
+                var cell = chf.cells[x + z * chf.width];
+                for (int i = cell.index; i < cell.index + cell.count; ++i)
+                {
+                    for (int dir = 0; dir < 4; ++dir)
+                    {
+                        var con = RcCommons.GetCon(ref chf.spans[i], dir);
+                        if (con == RcConstants.RC_NOT_CONNECTED)
+                            continue;
+                        var nx = x + RcCommons.GetDirOffsetX(dir);
+                        var nz = z + RcCommons.GetDirOffsetY(dir);
+                        var y = chf.spans[i].y;
+                        var ny = chf.spans[chf.cells[nx + nz * chf.width].index + con].y;
+                        if (Math.Abs(ny - y) != climbVoxels || !(MathF.Abs((rasterizer.ExactTop(nx, nz, ny) - rasterizer.ExactTop(x, z, y)) ?? 0) > limit))
+                            continue;
+
+                        var cut = RcCompactSpanBuilder.NewBuilder(ref chf.spans[i]);
+                        RcCommons.SetCon(cut, dir, RcConstants.RC_NOT_CONNECTED);
+                        chf.spans[i] = cut.Build();
+                    }
+                }
+            }
+        }
     }
 
     // the steps taller than the default, cut everywhere but the regions

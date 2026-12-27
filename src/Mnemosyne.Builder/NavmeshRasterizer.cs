@@ -108,6 +108,8 @@ public class NavmeshRasterizer
     private int _minSpanGap;
     private int _walkableClimbThreshold; // if two spans have maximums within this number of voxels, their area is 'merged' (higher is selected)
     private float _walkableNormalThreshold; // triangle is considered 'walkable' if it's world-space normal's Y coordinate is >= this
+    // patched for Mnemosyne (2026-12-26): the unrounded height behind each span top, by column and voxel
+    private readonly Dictionary<(int Column, int Y), float> _exactTops = [];
     private int _voxShiftX;
     private int _voxShiftY;
     private int _voxShiftZ;
@@ -137,7 +139,10 @@ public class NavmeshRasterizer
         }
     }
 
-    public void Rasterize(SceneExtractor geom, SceneExtractor.MeshType types, bool perMeshInteriors, bool solidBelowNonManifold)
+    // patched for Mnemosyne (2026-12-26): water surfaces (`water`) are a separate pass, after everything else.
+    // A character wades on the bed of shallow water, not on its surface, so a mesh on the surface makes a log
+    // lying in it look low enough to step over (the Lochs' marsh: surface 36.0, bed 35.56, log 36.4).
+    public void Rasterize(SceneExtractor geom, SceneExtractor.MeshType types, bool perMeshInteriors, bool solidBelowNonManifold, bool water = false)
     {
         foreach (var (name, mesh) in geom.Meshes)
         {
@@ -146,7 +151,7 @@ public class NavmeshRasterizer
 
             foreach (var instance in mesh.Instances)
             {
-                if (RasterizeMesh(mesh, instance, out var minY) && perMeshInteriors)
+                if (RasterizeMesh(mesh, instance, water, out var minY) && perMeshInteriors)
                 {
                     int z0 = Math.Clamp((int)((instance.WorldBounds.Min.Z - _heightfield.bmin.Z) * _invCellXZ), 0, _heightfield.height - 1);
                     int z1 = Math.Clamp((int)((instance.WorldBounds.Max.Z - _heightfield.bmin.Z) * _invCellXZ), 0, _heightfield.height - 1);
@@ -164,7 +169,7 @@ public class NavmeshRasterizer
     }
 
     // if it returns true, the mesh borders were rasterized, so intersection set could be modified
-    public bool RasterizeMesh(SceneExtractor.Mesh mesh, SceneExtractor.MeshInstance instance, out int minimalY)
+    public bool RasterizeMesh(SceneExtractor.Mesh mesh, SceneExtractor.MeshInstance instance, bool water, out int minimalY)
     {
         minimalY = _maxY;
         if (instance.WorldBounds.Max.X <= _heightfield.bmin.X || instance.WorldBounds.Max.Z <= _heightfield.bmin.Z || instance.WorldBounds.Min.X >= _heightfield.bmax.X || instance.WorldBounds.Min.Z >= _heightfield.bmax.Z)
@@ -183,6 +188,9 @@ public class NavmeshRasterizer
 
             foreach (var p in part.Primitives)
             {
+                if (p.Flags.HasFlag(SceneExtractor.PrimitiveFlags.Fishable) != water)
+                    continue;
+
                 if ((outFlags[p.V1] & outFlags[p.V2] & outFlags[p.V3]) != OutFlags.None)
                     continue; // vertex is fully outside bounds, on one side of some plane
 
@@ -270,7 +278,15 @@ public class NavmeshRasterizer
                         y0 = Math.Clamp(y0, 0, _maxY - 1);
                         y1 = Math.Clamp(y1, y0, _maxY - 1);
 
+                        if (water && IsShallow(x, z, y1))
+                            continue;
+
                         AddSpan(x, z, y0, y1, areaId, realSolid);
+                        if (!water) // a swimmer comes up to the surface, however far below it the bed stops
+                        {
+                            ref var top = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(_exactTops, (z * _heightfield.width + x, y1), out var known);
+                            top = known ? Math.Max(top, maxY) : maxY;
+                        }
 
                         if (realSolid && _iset != null && invDiv != 0)
                         {
@@ -307,6 +323,22 @@ public class NavmeshRasterizer
             }
         }
         return true;
+    }
+
+    /// <summary>The highest surface that was rounded up to this span top, null for water and for a top no triangle made.</summary>
+    public float? ExactTop(int x, int z, int y) => _exactTops.TryGetValue((z * _heightfield.width + x, y), out var top) ? top : null;
+
+    // is there a bed within a step of a water surface at `y`, or something standing up out of the water?
+    // Within a step, so that the bed still joins the surface where the water gets deeper.
+    private bool IsShallow(int x, int z, int y)
+    {
+        for (var i = _heightfield.spans[z * _heightfield.width + x]; i != 0; i = _heightfield.Span(i).next)
+        {
+            ref var span = ref _heightfield.Span(i);
+            if (span.smin <= y && (span.smax > y || span.area != 0 && span.smax >= y - _walkableClimbThreshold))
+                return true;
+        }
+        return false;
     }
 
     private void AddSpan(int x, int z, int y0, int y1, int areaId, bool includeInVolume, bool mergeBelow = true)

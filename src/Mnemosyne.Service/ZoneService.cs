@@ -551,6 +551,8 @@ public sealed partial class ZoneService
                 // unreadable layout: nothing to say either way
             }
         }
+        if (reason == null && StoredRevision(meshPath) < 4)
+            reason = "built before shallow water and step heights were fixed (logs and ledges it walks into)";
         lock (_recapture)
             _recapture[meshPath] = (stamp, reason);
         return reason;

@@ -12,8 +12,9 @@ public static class ZoneBuilder
     /// which stored meshes a new capture would change.
     ///   1  everything before 2026-09-30
     ///   2  collision boxes in *navimesh* layers left out (<see cref="NavimeshScaffold"/>)
-    ///   3  game-files builds keep parts that share a collision shape (fences, railings)</summary>
-    public const int Revision = 3;
+    ///   3  game-files builds keep parts that share a collision shape (fences, railings)
+    ///   4  shallow water is walked on its bed, and steps that only pass as climbable by rounding are cut</summary>
+    public const int Revision = 4;
 
     // convenience overload so hosts don't need Lumina types
     public static global::Navmesh.Navmesh Build(string sqpackDir, string bgPath, bool flyable, Action<int, int>? progress = null,
