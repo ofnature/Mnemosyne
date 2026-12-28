@@ -43,6 +43,10 @@ if (args.Length > 0 && args[0] == "transitions")
 if (args.Length > 0 && args[0] == "climbcomb")
     return Mnemosyne.Cli.ClimbComb.Run(args);
 
+// drops: ledges a character could walk off instead of walking round, and what that would save
+if (args.Length > 0 && args[0] == "drops")
+    return Mnemosyne.Cli.Drops.Run(args);
+
 // trace: replay route files leg by leg - what walks, what our data covers, what nobody explains
 if (args.Length > 0 && args[0] == "trace")
     return Mnemosyne.Cli.Trace.Run(args);

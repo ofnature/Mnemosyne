@@ -310,6 +310,13 @@ public sealed class MeshPathfinder(DtNavMesh mesh)
         return id;
     }
 
+    /// <summary>Do these two points snap to the same connected ground?</summary>
+    public bool SameIsland(Vector3 a, Vector3 b)
+    {
+        BuildIslands();
+        return _islandOf!.TryGetValue(NearestPolyRef(a), out var ia) && _islandOf.TryGetValue(NearestPolyRef(b), out var ib) && ia == ib;
+    }
+
     /// <summary>Is `to` in a different island from `from`, links included? True means no search
     /// can reach it, and <paramref name="nearest"/> is the closest ground the start *can* reach
     /// — which is the useful half of that answer, since walking as far as possible is usually
