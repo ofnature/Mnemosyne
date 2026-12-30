@@ -74,8 +74,13 @@ public static class VoxelSearch
             var t = Math.Min(Math.Min(tx, ty), Math.Min(tz, 1));
             // Service.Log.Debug($"{fromVoxel:X} -> {toVoxel:X}: t={tx:f3}x{ty:f3}x{tz:f3}={t:f3}");
             var tAdj = Math.Min(t + eps, 1);
-            var proj = fromPos + tAdj * ab;
+            // patched for Mnemosyne: from + (to - from) can round to just short of `to`, which on a
+            // voxel edge is the wrong voxel - and the planner's own points all sit on voxel edges
+            var proj = tAdj < 1 ? fromPos + tAdj * ab : toPos;
             var (nextVoxel, nextEmpty) = volume.FindLeafVoxel(proj.Floor());
+            // `to` lies on this voxel's edge and belongs to its neighbour: the line ends here
+            if (nextVoxel == fromVoxel && tAdj >= 1)
+                (nextVoxel, nextEmpty) = (toVoxel, volume.IsEmpty(toVoxel));
             if (nextVoxel == fromVoxel)
                 throw new PathfindLoopException(origFrom, toVoxel, fromPos, toPos);
             yield return (nextVoxel, t, nextEmpty);
